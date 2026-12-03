@@ -1,0 +1,212 @@
+import numpy as np
+import scipy.sparse as sp
+import matplotlib.pyplot as plt
+
+def create_three_room_gridworld(room_size=7):
+    """Creates a 3-room gridworld topology with layout coordinates."""
+    height, width = room_size, room_size * 3
+    grid_map = -1 * np.ones((height, width), dtype=int)
+    state_id = 0
+    state_coords = {}
+    
+    for r in range(3):
+        for y in range(height):
+            for x in range(room_size):
+                global_x = r * room_size + x
+                grid_map[y, global_x] = state_id
+                state_coords[state_id] = (y, global_x)
+                state_id += 1
+                
+    num_states = state_id
+    A = np.zeros((num_states, num_states))
+    
+    for s_id in range(num_states):
+        y, x = state_coords[s_id]
+        for dy, dx in [(-1,0), (1,0), (0,-1), (0,1)]:
+            ny, nx = y + dy, x + dx
+            if 0 <= ny < height and 0 <= nx < width:
+                neighbor_id = grid_map[ny, nx]
+                if neighbor_id != -1:
+                    A[s_id, neighbor_id] = 1
+                    
+    # Insert Doors
+    mid_row = room_size // 2
+    for y in range(height):
+        if y != mid_row:
+            s1, s2 = grid_map[y, room_size - 1], grid_map[y, room_size]
+            A[s1, s2] = A[s2, s1] = 0
+            s3, s4 = grid_map[y, (2 * room_size) - 1], grid_map[y, 2 * room_size]
+            A[s3, s4] = A[s4, s3] = 0
+            
+    return A, num_states, grid_map, state_coords
+
+def compute_operators(A):
+    """Returns both the standard transition matrix P_rw and the lazy P_lazy matrix."""
+    degrees = np.sum(A, axis=1)
+    D_inv = np.diag(1.0 / degrees)
+    P_rw = D_inv @ A  # True environment transitions
+    P_lazy = 0.5 * (np.eye(A.shape[0]) + P_rw)  # For Wavelet Construction
+    return P_rw, P_lazy
+
+def construct_diffusion_wavelets(P_lazy, num_levels=4):
+    """Compiles the multiscale structural basis functions."""
+    N = P_lazy.shape[0]
+    wavelet_dict = {}
+    P_current = P_lazy.copy()
+    
+    wavelet_dict['Psi_0'] = np.eye(N) - P_current
+    for j in range(1, num_levels + 1):
+        P_next = np.linalg.matrix_power(P_current, 2)
+        wavelet_dict[f'Psi_{j}'] = P_current - P_next
+        P_current = P_next
+        
+    wavelet_dict[f'Phi_{num_levels}'] = P_current
+    return wavelet_dict
+
+# --- 1. Environment & Wavelet Architecture Initialization ---
+room_size = 7
+gamma = 0.95  # Discount factor
+A, num_states, grid_map, state_coords = create_three_room_gridworld(room_size)
+P_rw, P_lazy = compute_operators(A)
+wavelets = construct_diffusion_wavelets(P_lazy, num_levels=4)
+
+# Build the feature matrix / dictionary matrix (Size: Num_States x Total_Bases)
+Phi_target = wavelets['Phi_4']
+Psi_combined = [wavelets[f'Psi_{j}'] for j in range(5)]
+Dictionary = np.hstack([Phi_target] + Psi_combined)
+
+# --- 2. Define Reward Matrix ---
+# Reward is 0 everywhere except for a large positive goal and a deep trap in Room 3
+Reward = np.zeros(num_states)
+goal_id = grid_map[room_size - 2, 3 * room_size - 2]
+trap_id = grid_map[1, 2 * room_size + 2]
+Reward[goal_id] = 10.0
+Reward[trap_id] = -5.0
+
+# --- 3. Value Function Approximation Loop (LSVI) ---
+# Instead of tracking V(s) for 147 states, we track weights w for our basis features
+num_features = Dictionary.shape[1]
+weights = np.zeros(num_features)
+iterations = 60
+tolerance = 1e-5
+
+print("Starting Diffusion Wavelet Value Function Approximation...")
+for i in range(iterations):
+    # Map weights to current full state-space value estimates
+    V_current = Dictionary @ weights
+    
+    # Calculate target values using the Bellman Expectation Equation
+    # V_target = R + gamma * P_rw * V_current
+    V_target = Reward + gamma * (P_rw @ V_current)
+    
+    # Update feature weights via Least-Squares Linear Projection
+    next_weights, _, _, _ = np.linalg.lstsq(Dictionary, V_target, rcond=None)
+    
+    # Check weight divergence threshold
+    if np.linalg.norm(next_weights - weights) < tolerance:
+        print(f"Converged early at iteration {i}!")
+        weights = next_weights
+        break
+    weights = next_weights
+
+# Final Approximated Value Function
+V_approximated = Dictionary @ weights
+
+# --- 4. Verification Plot ---
+def state_vector_to_grid(vector):
+    grid = np.zeros(grid_map.shape)
+    grid[grid_map == -1] = np.nan
+    for s_id, val in enumerate(vector):
+        y, x = state_coords[s_id]
+        grid[y, x] = val
+    return grid
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+# Plot Approximated V(s)
+im1 = axes[0].imshow(state_vector_to_grid(V_approximated), cmap='jet')
+axes[0].set_title("Approximated Value Function V(s) via Wavelet VFA")
+fig.colorbar(im1, ax=axes[0], fraction=0.015, pad=0.04)
+
+# Plot Policy Trajectory Direction (Gradient Vectors of V)
+grid_v = state_vector_to_grid(V_approximated)
+Y, X = np.where(grid_map != -1)
+dy, dx = np.gradient(grid_v)
+# Filter out valid steps
+dy_valid = dy[grid_map != -1]
+dx_valid = dx[grid_map != -1]
+
+axes[1].imshow(grid_v, cmap='gray', alpha=0.3)
+axes[1].quiver(X, Y, dx_valid, -dy_valid, color='red', scale=25)
+axes[1].set_title("Implied Policy Directions (V-Gradients)")
+
+for ax in axes:
+    ax.set_xticks(np.arange(-0.5, room_size * 3, room_size), minor=True)
+    ax.grid(which='minor', color='black', linestyle='-', linewidth=2)
+
+plt.tight_layout()
+#plt.show()
+plt.savefig("VFA.png")
+
+
+
+#----------------------------------------------------------
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+def visualize_wavelet_scales(wavelets, grid_map, state_coords, focal_state_id):
+    """
+    Visualizes different scales of diffusion wavelets centered around a focal state.
+    """
+    def to_grid(vector):
+        grid = np.zeros(grid_map.shape)
+        grid[grid_map == -1] = np.nan  # Mask out walls
+        for s_id, val in enumerate(vector):
+            y, x = state_coords[s_id]
+            grid[y, x] = val
+        return grid
+
+    # Extract different scales for the chosen focal state
+    scales_to_plot = {
+        'Fine Details ($\Psi_0$)': wavelets['Psi_0'][:, focal_state_id],
+        'Local Structure ($\Psi_1$)': wavelets['Psi_1'][:, focal_state_id],
+        'Room-Scale Structure ($\Psi_3$)': wavelets['Psi_3'][:, focal_state_id],
+        'Global Trend ($\Phi_4$)': wavelets['Phi_4'][:, focal_state_id]
+    }
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 8))
+    axes = axes.flatten()
+
+    focal_y, focal_x = state_coords[focal_state_id]
+
+    for idx, (title, vec) in enumerate(scales_to_plot.items()):
+        grid_data = to_grid(vec)
+        
+        # Use a diverging colormap centered at 0 to see positive/negative wave ripples
+        v_max = np.nanmax(np.abs(grid_data)) if np.nanmax(np.abs(grid_data)) > 0 else 1.0
+        im = axes[idx].imshow(grid_data, cmap='bwr', vmin=-v_max, vmax=v_max, origin='upper')
+        
+        # Mark the focal state position with a green cross
+        axes[idx].plot(focal_x, focal_y, 'gx', markersize=12, markeredgewidth=3, label='Focal State')
+        
+        axes[idx].set_title(title, fontsize=12)
+        fig.colorbar(im, ax=axes[idx], fraction=0.015, pad=0.04)
+        
+        # Draw clean grid boundaries for rooms
+        room_size = grid_map.shape[0]
+        axes[idx].set_xticks(np.arange(-0.5, room_size * 3, room_size), minor=True)
+        axes[idx].grid(which='minor', color='black', linestyle='-', linewidth=2)
+        axes[idx].set_xlabel("X Coords")
+        axes[idx].set_ylabel("Y Coords")
+
+    plt.suptitle(f"Diffusion Wavelet Structural Decomposition Centered at State {focal_state_id}", fontsize=14, y=0.98)
+    plt.tight_layout()
+    #plt.show()
+    plt.savefig("dw_viz.png")
+
+# --- Example Usage ---
+# Assuming you ran the previous script setup:
+# Choose a focal state in Room 1 near the first doorway bottleneck
+focal_state = grid_map[room_size // 2, room_size - 2] 
+visualize_wavelet_scales(wavelets, grid_map, state_coords, focal_state)

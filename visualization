@@ -1,0 +1,58 @@
+from VFA import *
+import numpy as np
+import matplotlib.pyplot as plt
+
+def visualize_wavelet_scales(wavelets, grid_map, state_coords, focal_state_id):
+    """
+    Visualizes different scales of diffusion wavelets centered around a focal state.
+    """
+    def to_grid(vector):
+        grid = np.zeros(grid_map.shape)
+        grid[grid_map == -1] = np.nan  # Mask out walls
+        for s_id, val in enumerate(vector):
+            y, x = state_coords[s_id]
+            grid[y, x] = val
+        return grid
+
+    # Extract different scales for the chosen focal state
+    scales_to_plot = {
+        'Fine Details ($\Psi_0$)': wavelets['Psi_0'][:, focal_state_id],
+        'Local Structure ($\Psi_1$)': wavelets['Psi_1'][:, focal_state_id],
+        'Room-Scale Structure ($\Psi_3$)': wavelets['Psi_3'][:, focal_state_id],
+        'Global Trend ($\Phi_4$)': wavelets['Phi_4'][:, focal_state_id]
+    }
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 8))
+    axes = axes.flatten()
+
+    focal_y, focal_x = state_coords[focal_state_id]
+
+    for idx, (title, vec) in enumerate(scales_to_plot.items()):
+        grid_data = to_grid(vec)
+        
+        # Use a diverging colormap centered at 0 to see positive/negative wave ripples
+        v_max = np.nanmax(np.abs(grid_data)) if np.nanmax(np.abs(grid_data)) > 0 else 1.0
+        im = axes[idx].imshow(grid_data, cmap='bwr', vmin=-v_max, vmax=v_max, origin='upper')
+        
+        # Mark the focal state position with a green cross
+        axes[idx].plot(focal_x, focal_y, 'gx', markersize=12, markeredgewidth=3, label='Focal State')
+        
+        axes[idx].set_title(title, fontsize=12)
+        fig.colorbar(im, ax=axes[idx], fraction=0.015, pad=0.04)
+        
+        # Draw clean grid boundaries for rooms
+        room_size = grid_map.shape[0]
+        axes[idx].set_xticks(np.arange(-0.5, room_size * 3, room_size), minor=True)
+        axes[idx].grid(which='minor', color='black', linestyle='-', linewidth=2)
+        axes[idx].set_xlabel("X Coords")
+        axes[idx].set_ylabel("Y Coords")
+
+    plt.suptitle(f"Diffusion Wavelet Structural Decomposition Centered at State {focal_state_id}", fontsize=14, y=0.98)
+    plt.tight_layout()
+    plt.show()
+
+# --- Example Usage ---
+# Assuming you ran the previous script setup:
+# Choose a focal state in Room 1 near the first doorway bottleneck
+focal_state = grid_map[room_size // 2, room_size - 2] 
+visualize_wavelet_scales(wavelets, grid_map, state_coords, focal_state)

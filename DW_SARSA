@@ -1,0 +1,241 @@
+import numpy as np
+import scipy.linalg as linalg
+
+# =====================================================================
+# 1. Mahadevan's Diffusion Wavelet Tree Algorithm
+# =====================================================================
+def pivoted_qr_truncate(A, epsilon):
+    """Simulates SPQR(A, epsilon) via rank-revealing pivoted QR decomposition."""
+    Q, R, P = linalg.qr(A, pivoting=True)
+    diag_R = np.abs(np.diag(R))
+    rank = max(np.sum(diag_R > epsilon), 1)
+    
+    Q_truncated = Q[:, :rank]
+    R_truncated = R[:rank, :]
+    inv_P = np.argsort(P)
+    R_truncated = R_truncated[:, inv_P]
+    
+    return Q_truncated, R_truncated
+
+def diffusion_wavelet_tree(T, epsilon, J):
+    """
+    Computes the multi-scale scaling function bases (\Phi_j) and wavelet bases (\Psi_j)
+    by alternating dyadic squaring and sparse QR compression.
+    """
+    n = T.shape[0]
+    Phi_0 = np.eye(n)
+    T_0 = T.copy()
+    
+    phi_list = [Phi_0]
+    psi_list = []
+    T_list = [T_0]
+    
+    for j in range(J):
+        T_j = T_list[j]
+        Phi_j = phi_list[j]
+        n_j = T_j.shape[0]
+        
+        Q_j, R_j = pivoted_qr_truncate(T_j, epsilon)
+        
+        Phi_next = Phi_j @ Q_j
+        phi_list.append(Phi_next)
+        
+        T_next = R_j @ R_j.T
+        T_list.append(T_next)
+        
+        Orthogonal_Complement = np.eye(n_j) - (Q_j @ Q_j.T)
+        Q_psi, _ = pivoted_qr_truncate(Orthogonal_Complement, epsilon)
+        
+        Psi_j = Phi_j @ Q_psi
+        psi_list.append(Psi_j)
+        
+    return phi_list, psi_list
+
+def get_wavelet_features(phis, psis, level=1):
+    """Combines scaling bases up to a target level to use as state features."""
+    return phis[level]
+
+# =====================================================================
+# 2. Structural Room-Based Grid World Environment
+# =====================================================================
+class RoomGridWorld:
+    """
+    Creates a grid layout made of partitioned rooms connected by doors,
+    built dynamically to completely eliminate syntax/formatting issues.
+    """
+    def __init__(self, room_layout_type="2x2_open"):
+        # Create a base 7x7 grid of open walkable spaces (zeros)
+        self.grid = np.zeros((7, 7), dtype=int)
+        
+        # Build structural interior wall dividers to form 4 distinct rooms
+        self.grid[3, :] = 1  # Horizontal wall dividing top and bottom rooms
+        self.grid[:, 3] = 1  # Vertical wall dividing left and right rooms
+        
+        # Create the doors connecting the rooms (0 = open walkway, 1 = solid wall)
+        self.grid[3, 1] = 0  # Door between bottom-left and top-left rooms
+        self.grid[3, 5] = 0  # Door between bottom-right and top-right rooms
+        self.grid[1, 3] = 0  # Door between top-left and top-right rooms
+        self.grid[5, 3] = 0  # Door between bottom-left and bottom-right rooms
+        
+        # Scenario change: block the bottom door to model the paper's closed-door test
+        if room_layout_type == "2x2_door_closed":
+            self.grid[5, 3] = 1  # Close/block the bottom door
+            
+        self.height, self.width = self.grid.shape
+        self.open_cells = [tuple(c) for c in np.argwhere(self.grid == 0)]
+        self.num_states = len(self.open_cells)
+        self.cell_to_state = {cell: i for i, cell in enumerate(self.open_cells)}
+        
+        # 4 Actions: Up, Down, Left, Right
+        self.actions = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+        self.num_actions = len(self.actions)
+
+    def get_diffusion_matrix(self):
+        """Constructs a symmetric self-adjoint diffusion operator T from graph connectivity."""
+        W = np.zeros((self.num_states, self.num_states))
+        for s_idx, (r, c) in enumerate(self.open_cells):
+            for dr, dc in self.actions:
+                nr, nc = r + dr, c + dc
+                if (nr, nc) in self.cell_to_state:
+                    n_idx = self.cell_to_state[(nr, nc)]
+                    W[s_idx, n_idx] = 1.0
+                    
+        # Lazy random walk self-loop step to prevent bipartite periodic oscillations
+        np.fill_diagonal(W, 1.0)
+        
+        # Symmetric operator normalization: T = D^{-1/2} * W * D^{-1/2}
+        d = np.sum(W, axis=1)
+        D_inv_sqrt = np.diag(1.0 / np.sqrt(d))
+        return D_inv_sqrt @ W @ D_inv_sqrt
+
+    def step(self, state_id, action_id, goal_id):
+        """Advances the environment state by 1 step."""
+        r, c = self.open_cells[state_id]
+        dr, dc = self.actions[action_id]
+        next_cell = (r + dr, c + dc)
+        
+        if next_cell in self.cell_to_state:
+            next_state_id = self.cell_to_state[next_cell]
+        else:
+            next_state_id = state_id  # Hit wall boundary, stay in place
+            
+        done = (next_state_id == goal_id)
+        reward = 20.0 if done else -1.0
+        return next_state_id, reward, done
+
+# =====================================================================
+# 3. Linear Feature SARSA Agent
+# =====================================================================
+class LinearSARSAAgent:
+    """SARSA control agent utilizing linear function approximation over wavelet bases."""
+    def __init__(self, num_actions, num_features, lr=0.1, gamma=0.95, epsilon=0.1):
+        self.num_actions = num_actions
+        self.lr = lr
+        self.gamma = gamma
+        self.epsilon = epsilon
+        self.weights = np.zeros((num_features, num_actions))
+        
+    def get_q_values(self, features):
+        return features @ self.weights
+        
+    def choose_action(self, features):
+        if np.random.rand() < self.epsilon:
+            return np.random.choice(self.num_actions)
+        return np.argmax(self.get_q_values(features))
+        
+    def update(self, phi, action, reward, next_phi, next_action, done):
+        current_q = (phi @ self.weights)[action]
+        if done:
+            target = reward
+        else:
+            target = reward + self.gamma * (next_phi @ self.weights)[next_action]
+            
+        td_error = target - current_q
+        self.weights[:, action] += self.lr * td_error * phi
+
+# =====================================================================
+# 4. Running the Experiment Workflow
+# =====================================================================
+def train_agent(env, feature_matrix, agent, goal_state, episodes=10):
+    episode_steps = []
+    for ep in range(episodes):
+        state = 0  # Start position (top-left corner of the grid)
+        phi = feature_matrix[state, :]
+        action = agent.choose_action(phi)
+        
+        steps = 0
+        done = False
+        while not done and steps < 200:
+            next_state, reward, done = env.step(state, action, goal_state)
+            next_phi = feature_matrix[next_state, :]
+            next_action = agent.choose_action(next_phi)
+            
+            agent.update(phi, action, reward, next_phi, next_action, done)
+            
+            state = next_state
+            phi = next_phi
+            action = next_action
+            steps += 1
+            
+        episode_steps.append(steps)
+    return episode_steps
+
+
+
+
+
+if __name__ == "__main__":
+    print("="*75)
+    print(" PHASE 1: INITIAL TRAINING ON ENVIRONMENT 1 (ALL DOORS OPEN)")
+    print("="*75)
+
+    
+    #Phase 1: Training on the Original Environment (All Doors Open)
+    env1 = RoomGridWorld(room_layout_type="2x2_open")
+    T1 = env1.get_diffusion_matrix()
+    
+    # Generate multi-scale representations using Mahadevan's tree pipeline
+    phis1, psis1 = diffusion_wavelet_tree(T1, epsilon=1e-3, J=3)
+    X1 = get_wavelet_features(phis1, psis1, level=2)
+    goal_1 = env1.num_states - 1  # Goal state is in the bottom-right corner room
+    
+    agent = LinearSARSAAgent(num_actions=env1.num_actions, num_features=X1.shape[1])
+    steps_env1 = train_agent(env1, X1, agent, goal_1, episodes=10)
+
+    
+    print(f"Layout 1: {env1.num_states} states compressed into {X1.shape[1]} Wavelet Features.")
+    for ep, s in enumerate(steps_env1):
+        print(f"  Episode {ep+1:02d}: Steps taken to reach goal = {s}")
+
+
+
+
+    print("\n" + "="*75)
+    print(" PHASE 2: TRANSFER AGENT WEIGHTS TO ENVIRONMENT 2 (BOTTOM DOOR BLOCKED)")
+    print("="*75)
+
+    #Phase 2: The Structural Change and Weight Transfer
+    env2 = RoomGridWorld(room_layout_type="2x2_door_closed")
+    T2 = env2.get_diffusion_matrix()
+    
+    # Generate the feature basis for the new layout topology
+    phis2, psis2 = diffusion_wavelet_tree(T2, epsilon=1e-3, J=3)
+    X2 = get_wavelet_features(phis2, psis2, level=2)
+    goal_2 = env2.num_states - 1
+    
+   
+   
+    # Map the learned structural weights to match the modified environment's shape
+    old_weights = agent.weights.copy()
+    new_weights = np.zeros((X2.shape[1], env2.num_actions))
+    
+    min_features = min(old_weights.shape[0], new_weights.shape[0])
+    new_weights[:min_features, :] = old_weights[:min_features, :]
+    agent.weights = new_weights  # Transplant structural weight matrices directly
+    
+    # Observe performance metrics in the modified world layout
+    steps_env2 = train_agent(env2, X2, agent, goal_2, episodes=10)
+    
+    print(f"Layout 2: {env2.num_states} states compressed into {X2.shape[1]} Wavelet Features.")
+    for ep, s in enumerate(steps_env2):
+        print(f"  Episode {ep+1:02d}: Steps taken to reach goal = {s}")

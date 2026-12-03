@@ -1,0 +1,198 @@
+import numpy as np
+import scipy.linalg as linalg
+import matplotlib.pyplot as plt
+
+def pivoted_qr_truncate(A, epsilon):
+    """
+    Simulates SPQR(A, epsilon) by performing a pivoted QR decomposition
+    and truncating columns where the diagonal elements of R fall below epsilon.
+    """
+    # Perform QR with column pivoting: A[:, P] = Q @ R
+    Q, R, P = linalg.qr(A, pivoting=True)
+    
+    # Determine the numerical rank based on the precision threshold epsilon
+    diag_R = np.abs(np.diag(R))
+    rank = np.sum(diag_R > epsilon)
+    
+    # Ensure we keep at least one basis vector if everything is below threshold
+    rank = max(rank, 1) 
+    
+    # Extract the truncated orthogonal basis Q and upper-triangular R
+    Q_truncated = Q[:, :rank]
+    R_truncated = R[:rank, :]
+    
+    # Undo the permutation on the columns of R to maintain correct alignment
+    inv_P = np.argsort(P)
+    R_truncated = R_truncated[:, inv_P]
+    
+    return Q_truncated, R_truncated
+
+
+
+
+
+def diffusion_wavelet_tree(T, epsilon, J):
+    """
+    Computes the Diffusion Wavelet Tree of a self-adjoint diffusion operator T.
+    
+    Parameters:
+    -----------
+    T : ndarray of shape (n, n)
+        Self-adjoint diffusion operator matrix.
+    epsilon : float
+        Precision threshold for truncation.
+    J : int
+        Number of multi-scale levels to compute.
+        
+    Returns:
+    --------
+    phi_list : list of ndarray
+        Scaling function bases for each level j (0 <= j <= J).
+    psi_list : list of ndarray
+        Wavelet bases for each level j (0 <= j < J).
+    T_list : list of ndarray
+        Compressed diffusion operators at each level j (0 <= j <= J).
+    """
+    n = T.shape[0]
+    
+    # 1: \Phi_0 \leftarrow I_n
+    Phi_0 = np.eye(n)
+    
+    # 2: T_0 \leftarrow T
+    T_0 = T.copy()
+    
+    # Initialize storage lists matching the mathematical definitions
+    phi_list = [Phi_0]
+    psi_list = []
+    T_list = [T_0]
+    
+    # 3: for j = 0, ..., J-1 do
+    for j in range(J):
+        T_j = T_list[j]
+        Phi_j = phi_list[j]
+        n_j = T_j.shape[0]
+        
+        # 4: Q_j, R_j \leftarrow SPQR(T_j, \epsilon)
+        Q_j, R_j = pivoted_qr_truncate(T_j, epsilon)
+        
+        # 5: \Phi_{j+1} \leftarrow \Phi_j @ Q_j
+        Phi_next = Phi_j @ Q_j
+        phi_list.append(Phi_next)
+        
+        # 6: T_{j+1} \leftarrow R_j @ R_j^T
+        T_next = R_j @ R_j.T
+        T_list.append(T_next)
+        
+        # 7: \Psi_j \leftarrow \Phi_j @ SPQR(I_{n_j} - Q_j @ Q_j^T, \epsilon)
+        # For the wavelet basis complement, we only need the orthogonal basis matrix Q
+        Orthogonal_Complement = np.eye(n_j) - (Q_j @ Q_j.T)
+        Q_psi, _ = pivoted_qr_truncate(Orthogonal_Complement, epsilon)
+        
+        Psi_j = Phi_j @ Q_psi
+        psi_list.append(Psi_j)
+        
+    # 9: return matrices across all structural levels
+    return phi_list, psi_list, T_list
+
+
+
+
+"""# ==========================================
+# Example Usage:
+# ==========================================
+if __name__ == "__main__":
+    # Create a simple 1D line graph self-adjoint diffusion operator (Laplacian-style walk)
+    np.random.seed(42)
+    n_nodes = 20
+    
+    # Generate a random symmetric/self-adjoint matrix
+    W = np.random.rand(n_nodes, n_nodes)
+    W = (W + W.T) / 2.0  # Force perfect symmetry
+    
+    # Convert to a valid diffusion operator matrix (normalized symmetric Laplacian)
+    D_inv_sqrt = np.diag(1.0 / np.sqrt(np.sum(W, axis=1)))
+    T_example = D_inv_sqrt @ W @ D_inv_sqrt 
+    
+    # Run the Diffusion Wavelet Tree
+    precision = 1e-2
+    levels = 3
+    phis, psis, Ts = diffusion_wavelet_tree(T_example, precision, levels)
+    
+    # Print out results showing compression at each step
+    print(f"--- Diffusion Wavelet Compression Profile (Precision: {precision}) ---")
+    for level in range(levels + 1):
+        print(f"Level {level}:")
+        print(f"  -> Compressed Operator T_{level} Shape: {Ts[level].shape}")
+        print(f"  -> Scaling Functions \u03a6_{level} Shape: {phis[level].shape}")
+        if level < levels:
+            print(f"  -> Wavelet Basis \u03a8_{level} Shape:    {psis[level].shape}")"""
+
+
+# ==========================================
+# 2. Setup a Geometric 1D Space (Path Graph)
+# ==========================================
+n_nodes = 100
+# Create adjacency matrix for a 1D line graph
+W = np.zeros((n_nodes, n_nodes))
+for i in range(n_nodes - 1):
+    W[i, i+1] = 1.0
+    W[i+1, i] = 1.0
+
+# Add a slight self-loop to ensure non-negativity
+np.fill_diagonal(W, 1.0)
+
+# Construct a valid symmetric diffusion operator (normalized graph Laplacian format)
+D_inv_sqrt = np.diag(1.0 / np.sqrt(np.sum(W, axis=1)))
+T_operator = D_inv_sqrt @ W @ D_inv_sqrt
+
+# Run the pipeline
+precision = 1e-4
+max_levels = 4
+phis, psis, Ts = diffusion_wavelet_tree(T_operator, precision, max_levels)
+
+
+# ==========================================
+# 3. Plotting and Visualization
+# ==========================================
+fig, axes = plt.subplots(4, 2, figsize=(14, 10), sharex=True)
+fig.suptitle("Diffusion Wavelet Tree: Scaling Functions vs. Wavelets", fontsize=16, fontweight='bold')
+
+# Pick sample column indices to plot from the bases
+# We pick vectors located near the center of the graph space for clean viewing
+phi_sample_idx = phis[2].shape[1] // 2
+psi_sample_idx = psis[2].shape[1] // 2
+
+for j in range(4):
+    # --- Left Column: Scaling Functions (\u03a6_j) ---
+    ax_phi = axes[j, 0]
+    # Check how many compressed dimensions remain at this level
+    num_phi = phis[j].shape[1]
+    # Select a central scaling function to display
+    idx_p = min(phi_sample_idx, num_phi - 1)
+    ax_phi.plot(phis[j][:, idx_p], color='royalblue', lw=2.5, label=f"Level {j}")
+    ax_phi.fill_between(range(n_nodes), phis[j][:, idx_p], color='royalblue', alpha=0.15)
+    ax_phi.set_ylabel(f"Level j = {j}", fontsize=11, fontweight='bold')
+    ax_phi.grid(True, alpha=0.3)
+    if j == 0:
+        ax_phi.set_title("Scaling Functions ($\Phi_j$)\n[Low-Pass / Blurs Data]", fontsize=13, color='navy')
+    ax_phi.legend(loc='upper right')
+    
+    # --- Right Column: Wavelets (\u03a8_j) ---
+    ax_psi = axes[j, 1]
+    if j < len(psis):
+        num_psi = psis[j].shape[1]
+        idx_s = min(psi_sample_idx, num_psi - 1)
+        ax_psi.plot(psis[j][:, idx_s], color='crimson', lw=2, label=f"Level {j}")
+        ax_psi.fill_between(range(n_nodes), psis[j][:, idx_s], color='crimson', alpha=0.1)
+        if j == 0:
+            ax_psi.set_title("Wavelets ($\Psi_j$)\n[High-Pass / Details & Corners]", fontsize=13, color='darkred')
+        ax_psi.legend(loc='upper right')
+    else:
+        # At the highest level, there are no more wavelets generated
+        ax_psi.text(0.5, 0.5, "Highest Canopy Reached", ha='center', va='center', color='gray', style='italic')
+        
+    ax_psi.grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.xlabel("Graph Node Index (Spatial Coordinate)", fontsize=12)
+plt.show()

@@ -1,0 +1,621 @@
+import numpy as np
+import scipy.linalg as linalg
+import matplotlib.pyplot as plt
+
+# =====================================================================
+# 1. Mahadevan's Diffusion Wavelet Tree Algorithm
+# =====================================================================
+def pivoted_qr_truncate(A, epsilon):
+    Q, R, P = linalg.qr(A, pivoting=True)
+    diag_R = np.abs(np.diag(R))
+    rank = max(np.sum(diag_R > epsilon), 1)
+    
+    Q_truncated = Q[:, :rank]
+    R_truncated = R[:rank, :]
+    inv_P = np.argsort(P)
+    R_truncated = R_truncated[:, inv_P]
+    
+    return Q_truncated, R_truncated
+
+def diffusion_wavelet_tree(T, epsilon, J):
+    n, _ = T.shape
+    Phi_0 = np.eye(n)
+    T_0 = T.copy()
+    
+    phi_list = [Phi_0]
+    psi_list = []
+    T_list = [T_0]
+    
+    for j in range(J):
+        T_j = T_list[j]
+        Phi_j = phi_list[j]
+        n_j, _ = T_j.shape
+        
+        Q_j, R_j = pivoted_qr_truncate(T_j, epsilon)
+        
+        Phi_next = Phi_j @ Q_j
+        phi_list.append(Phi_next)
+        
+        T_next = R_j @ R_j.T
+        T_list.append(T_next)
+        
+        Orthogonal_Complement = np.eye(n_j) - (Q_j @ Q_j.T)
+        Q_psi, _ = pivoted_qr_truncate(Orthogonal_Complement, epsilon)
+        
+        Psi_j = Phi_j @ Q_psi
+        psi_list.append(Psi_j)
+        
+    return phi_list, psi_list, T_list
+
+# =====================================================================
+# 2. 7x7 Four-Rooms Grid World Environment (40 States / 39 States)
+# =====================================================================
+class RoomGridWorld:
+    def __init__(self, room_layout_type="2x2_open"):
+        self.height, self.width = 7, 7
+        self.grid = np.zeros((self.height, self.width), dtype=int)
+        
+        # Build intersecting walls to form 4 rooms of 3x3
+        for i in range(self.height):
+            self.grid[3, i] = 1
+            self.grid[i, 3] = 1
+            
+        # Open the 4 connecting doors
+        doors = [(1, 3), (3, 1), (3, 5), (5, 3)]
+        for r, c in doors:
+            self.grid[r, c] = 0
+            
+        # Scenario change: close the bottom door at (5, 3)
+        if room_layout_type == "2x2_door_closed":
+            r_closed, c_closed = 5, 3
+            self.grid[r_closed, c_closed] = 1
+            
+        self.open_cells = []
+        for r in range(self.height):
+            for c in range(self.width):
+                if self.grid[r, c] == 0:
+                    self.open_cells.append((r, c))
+                    
+        self.num_states = len(self.open_cells)
+        self.cell_to_state = {cell: i for i, cell in enumerate(self.open_cells)}
+        self.actions = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+        self.num_actions = len(self.actions)
+
+    def get_diffusion_matrix(self):
+        W = np.zeros((self.num_states, self.num_states))
+        for s_idx, (r, c) in enumerate(self.open_cells):
+            for dr, dc in self.actions:
+                nr, nc = r + dr, c + dc
+                if (nr, nc) in self.cell_to_state:
+                    W[s_idx, self.cell_to_state[(nr, nc)]] = 1.0
+        np.fill_diagonal(W, 1.0)
+        d = np.sum(W, axis=1)
+        D_inv_sqrt = np.diag(1.0 / np.sqrt(d))
+        return D_inv_sqrt @ W @ D_inv_sqrt
+
+    def step(self, state_id, action_id, goal_id):
+        r, c = self.open_cells[state_id]
+        dr, dc = self.actions[action_id]
+        next_cell = (r + dr, c + dc)
+        
+        if next_cell in self.cell_to_state:
+            next_state = self.cell_to_state[next_cell]
+        else:
+            next_state = state_id
+            
+        done = (next_state == goal_id)
+        reward = 20.0 if done else -1.0
+        return next_state, reward, done
+
+# =====================================================================
+# 3. Linear Feature SARSA Agent & Basis Alignment
+# =====================================================================
+class LinearSARSAAgent:
+    def __init__(self, num_actions, num_features, lr=0.1, gamma=0.95, epsilon=0.15):
+        self.num_actions = num_actions
+        self.lr = lr
+        self.gamma = gamma
+        self.epsilon = epsilon
+        self.weights = np.zeros((num_features, num_actions))
+        
+    def get_q_values(self, features):
+        return features @ self.weights
+        
+    def choose_action(self, features):
+        if np.random.rand() < self.epsilon:
+            return np.random.choice(self.num_actions)
+        return np.argmax(self.get_q_values(features))
+        
+    def update(self, phi, action, reward, next_phi, next_action, done):
+        current_q = (phi @ self.weights)[action]
+        target = reward if done else reward + self.gamma * (next_phi @ self.weights)[next_action]
+        td_error = target - current_q
+        # adjusts the basis coefficients (self.weights) step-by-step using temporal-difference gradient descent.
+        self.weights[:, action] += self.lr * td_error * phi
+
+def build_multiscale_features(phi_mat, psi_mat): #building the basis
+    X = np.column_stack((phi_mat, psi_mat))
+    norms = np.linalg.norm(X, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return X / norms
+
+def align_wavelet_weights(env1, X1, env2, X2, old_weights):
+    shared_idx_1, shared_idx_2 = [], []
+    for s2_idx, coord in enumerate(env2.open_cells):
+        if coord in env1.cell_to_state:
+            shared_idx_1.append(env1.cell_to_state[coord])
+            shared_idx_2.append(s2_idx)
+            
+    X1_shared = X1[shared_idx_1, :]
+    X2_shared = X2[shared_idx_2, :]
+    M = np.linalg.pinv(X2_shared) @ X1_shared
+    return M @ old_weights
+
+def train_linear_sarsa(env, feature_matrix, agent, goal_state, episodes=15):
+    episode_steps = []
+    for _ in range(episodes):
+        state = 0
+        phi = feature_matrix[state, :]
+        action = agent.choose_action(phi)
+        steps = 0
+        done = False
+        while not done and steps < 200:
+            next_state, reward, done = env.step(state, action, goal_state)
+            next_phi = feature_matrix[next_state, :]
+            next_action = agent.choose_action(next_phi)
+            agent.update(phi, action, reward, next_phi, next_action, done)
+            state, phi, action = next_state, next_phi, next_action
+            steps += 1
+        episode_steps.append(steps)
+    return episode_steps
+
+# =====================================================================
+# 4. Visualizations 
+# =====================================================================
+def plot_dw_scaling_functions(env, phis, s0_coord=(1, 1), levels=(1, 2, 3, 4)):
+    """Plots DW scaling functions centered at s_0=(1,1) on the 7x7 four-rooms grid."""
+    s0_idx = env.cell_to_state[s0_coord]
+    r0, c0 = s0_coord
+    fig, axes = plt.subplots(1, len(levels), figsize=(13, 3.4))
+    
+    cmap = plt.get_cmap("coolwarm").copy()
+    cmap.set_bad(color="#333333")
+    
+    for ax, lvl in zip(axes, levels):
+        Phi_j = phis[lvl]
+        _, n_j = Phi_j.shape
+        
+        row_vals = np.abs(Phi_j[s0_idx, :])
+        threshold = 0.25 * np.max(row_vals)
+        candidates = np.flatnonzero(row_vals >= threshold)
+        col_idx = int(candidates[0]) if candidates.size > 0 else int(np.argmax(row_vals))
+        
+        vec = Phi_j[:, col_idx].copy()
+        if vec[s0_idx] < 0:
+            vec = -vec
+            
+        grid_view = np.full((env.height, env.width), np.nan)
+        for idx, (r, c) in enumerate(env.open_cells):
+            grid_view[r, c] = vec[idx]
+            
+        vmax = np.nanmax(np.abs(grid_view))
+        ax.imshow(grid_view, cmap=cmap, vmin=-vmax, vmax=vmax)
+        
+        ax.plot(c0, r0, marker="o", markersize=7,
+                markerfacecolor="none", markeredgecolor="black", markeredgewidth=1.8)
+        ax.set_title(f"DW level {lvl} ($n_{{{lvl}}} = {n_j}$)", fontsize=11)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        
+    plt.suptitle("7x7 Grid World: DW Scaling Functions Relative to $s_0=(1,1)$", fontsize=13, y=0.98)
+    plt.tight_layout(rect=[0, 0, 1, 0.90])
+    #plt.show()
+    plt.savefig("DW scaling functions.png")
+
+def plot_reuse_curves(env1, T1, phis1, env2, T2, phis2, max_level=6, tol=1e-2):
+    """Plots reusable fraction of the 7x7 DW tree after closing door (5,3)."""
+    shared_1, shared_2 = [], []
+    for s2_idx, coord in enumerate(env2.open_cells):
+        if coord in env1.cell_to_state:
+            shared_1.append(env1.cell_to_state[coord])
+            shared_2.append(s2_idx)
+            
+    ideal_reuse = []
+    dw_basis_reuse = []
+    
+    T1_power = np.eye(env1.num_states)
+    T2_power = np.eye(env2.num_states)
+    
+    for j in range(max_level + 1):
+        if j == 0:
+            T1_power = T1.copy()
+            T2_power = T2.copy()
+        else:
+            T1_power = T1_power @ T1_power
+            T2_power = T2_power @ T2_power
+            
+        valid_generators = 0
+        for idx1, idx2 in zip(shared_1, shared_2):
+            g1 = T1_power[shared_1, idx1]
+            g2 = T2_power[shared_2, idx2]
+            rel_err = np.linalg.norm(g1 - g2) / (np.linalg.norm(g2) + 1e-12)
+            if rel_err < tol:
+                valid_generators += 1
+        ideal_reuse.append(100.0 * valid_generators / env2.num_states)
+        
+        Phi1_s = phis1[j][shared_1, :]
+        Phi2_s = phis2[j][shared_2, :]
+        _, num_cols = Phi2_s.shape
+        
+        U1, _, _ = linalg.svd(Phi1_s, full_matrices=False)
+        proj = U1 @ (U1.T @ Phi2_s)
+        
+        valid_basis = 0
+        for col in range(num_cols):
+            err = np.linalg.norm(Phi2_s[:, col] - proj[:, col]) / (np.linalg.norm(Phi2_s[:, col]) + 1e-12)
+            if err < tol:
+                valid_basis += 1
+        dw_basis_reuse.append(100.0 * valid_basis / num_cols)
+
+    levels = np.arange(max_level + 1)
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    
+    ax.plot(levels, ideal_reuse, "-o", color="#2b6cb0", lw=2, markersize=5,
+            label=r"generators $T^{2^j}\delta_x$ (ideal local basis)")
+    ax.plot(levels, dw_basis_reuse, "--s", color="#dd6b20", lw=2, markersize=5,
+            label="current DW basis (pivoted QR)")
+    
+    ax.set_ylim(-5, 105)
+    ax.set_xticks(levels)
+    ax.set_xticklabels([f"{j}\n$2^{{{j}}}$" for j in levels])
+    ax.set_xlabel("level $j$ / diffusion steps $2^j$", fontsize=11)
+    ax.set_ylabel("reusable after transfer (%)", fontsize=11)
+    ax.set_title("7x7 Four Rooms (Door Closed): DW Tree Reusability", fontsize=12)
+    ax.grid(True, linestyle=":", alpha=0.6)
+    ax.legend(loc="upper right")
+    
+    plt.tight_layout()
+    #plt.show()
+    plt.savefig("reusable fraction.png")
+
+
+
+
+#=====================================================================
+# Removing Higher (Coarser) Layers 
+#=====================================================================
+
+#2 testing only on phis
+def build_truncated_tree_features(phis, psis, top_level):
+    """Uses ONLY the scaling functions Phi_J at level J (true dimensionality reduction)."""
+    X = np.array(phis[top_level])
+    norms = np.linalg.norm(X, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return X / norms
+
+#1 keeping both phis and all psis
+#def build_truncated_tree_features(phis, psis, top_level):
+    """
+    Constructs features using only layers up to `top_level` (removing all coarser layers above it).
+    - top_level = 0: Only Phi_0 (no higher layers; equivalent to tabular SARSA)
+    - top_level > 0: Coarse scaling functions at `top_level` + fine wavelets below it
+    """
+    """Builds 2D feature matrix using only layers up to `top_level`."""
+#    if top_level == 0:
+#        X = np.asarray(phis.pop(0)) if False else np.array(phis[0])
+#    else:
+#        components = [phis[top_level]] + [psis[j] for j in range(top_level)]
+#        X = np.column_stack(components)
+        
+#    norms = np.linalg.norm(X, axis=1, keepdims=True)
+#    norms[norms == 0] = 1.0
+#    return X / norms
+
+
+def run_layer_ablation_experiment():
+    print(f"{'Top Layer (J)':<14} | {'Features':<8} | {'Phase 1 Last-10 Avg':<19} | {'Phase 2 Ep 1':<12} | {'Phase 2 Avg (25 eps)':<20}")
+    print("-" * 85)
+    
+    for top_j in range(5):
+        np.random.seed(42)
+        qr_epsilon = 0.1
+        
+        # --- Phase 1: Open Doors ---
+        env1 = RoomGridWorld("2x2_open")
+        T1 = env1.get_diffusion_matrix()
+        phis1, psis1, _ = diffusion_wavelet_tree(T1, epsilon=qr_epsilon, J=max(top_j, 1))
+        X1 = build_truncated_tree_features(phis1, psis1, top_level=top_j)
+        
+        _, n_feat_1 = X1.shape  # <-- Unpacks the tuple into an integer
+        
+        agent = LinearSARSAAgent(num_actions=env1.num_actions, num_features=n_feat_1, lr=0.1, epsilon=0.15)
+        steps_1 = train_linear_sarsa(env1, X1, agent, env1.num_states - 1, episodes=60)
+        
+        # --- Phase 2: Door Closed Transfer ---
+        env2 = RoomGridWorld("2x2_door_closed")
+        T2 = env2.get_diffusion_matrix()
+        phis2, psis2, _ = diffusion_wavelet_tree(T2, epsilon=qr_epsilon, J=max(top_j, 1))
+        X2 = build_truncated_tree_features(phis2, psis2, top_level=top_j)
+        
+        agent.weights = align_wavelet_weights(env1, X1, env2, X2, agent.weights)
+        agent.epsilon = 0.15
+        
+        steps_2 = []
+        for _ in range(25):
+            ep_s = train_linear_sarsa(env2, X2, agent, env2.num_states - 1, episodes=1).pop()
+            steps_2.append(ep_s)
+            agent.epsilon = max(0.02, agent.epsilon * 0.90)
+            
+        p1_late = np.mean(steps_1[-10:])
+        p2_first = next(iter(steps_2))
+        p2_avg = np.mean(steps_2)
+        print(f"J = {top_j:<10} | {n_feat_1:<8} | {p1_late:<19.1f} | {p2_first:<12d} | {p2_avg:<20.1f}")
+
+
+
+def plot_truncated_reuse_comparison(env1, T1, phis1, env2, T2, phis2, full_J=6, cut_J=3, tol=1e-2):
+    """
+    Compares tree reusability before vs. after removing higher coarser layers:
+      - Left: Level-by-level curve (Full Tree J=0..6 vs. Truncated Tree J=0..3)
+      - Right: Overall % of reusable basis vectors across your ablation table (J=0..4)
+    """
+    shared_1, shared_2 = [], []
+    for s2_idx, coord in enumerate(env2.open_cells):
+        if coord in env1.cell_to_state:
+            shared_1.append(env1.cell_to_state[coord])
+            shared_2.append(s2_idx)
+
+    ideal_reuse, dw_reuse = [], []
+    reusable_counts, total_counts = [], []
+    T1_power, T2_power = T1.copy(), T2.copy()
+
+    for j in range(full_J + 1):
+        if j > 0:
+            T1_power = T1_power @ T1_power
+            T2_power = T2_power @ T2_power
+
+        # 1. Ideal local generators T^{2^j} \delta_x
+        valid_gen = sum(
+            np.linalg.norm(T1_power[shared_1, i1] - T2_power[shared_2, i2])
+            / (np.linalg.norm(T2_power[shared_2, i2]) + 1e-12) < tol
+            for i1, i2 in zip(shared_1, shared_2)
+        )
+        ideal_reuse.append(100.0 * valid_gen / env2.num_states)
+
+        # 2. Pivoted QR DW scaling basis Phi_j
+        Phi1_s = phis1[j][shared_1, :]
+        Phi2_s = phis2[j][shared_2, :]
+        num_cols = Phi2_s.shape[1]
+
+        U1, _, _ = linalg.svd(Phi1_s, full_matrices=False)
+        proj = U1 @ (U1.T @ Phi2_s)
+
+        valid_basis = sum(
+            np.linalg.norm(Phi2_s[:, col] - proj[:, col])
+            / (np.linalg.norm(Phi2_s[:, col]) + 1e-12) < tol
+            for col in range(num_cols)
+        )
+        dw_reuse.append(100.0 * valid_basis / num_cols)
+        reusable_counts.append(valid_basis)
+        total_counts.append(num_cols)
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 4.6))
+
+    # --- Left Panel: Direct Overlay with Your Attached Full-Tree Plot ---
+    levels_full = np.arange(full_J + 1)
+    levels_cut = np.arange(cut_J + 1)
+
+    ax1.plot(levels_full, ideal_reuse, "-o", color="#2b6cb0", lw=1.8, alpha=0.45,
+             label=r"Full tree: ideal $T^{2^j}\delta_x$ (J=0..6)")
+    ax1.plot(levels_full, dw_reuse, "--s", color="#dd6b20", lw=1.8, alpha=0.45,
+             label="Full tree: DW basis (J=0..6)")
+
+    # Highlight kept lower layers (0..cut_J) and shade pruned coarser layers
+    ax1.plot(levels_cut, dw_reuse[:cut_J + 1], "-D", color="#2f855a", lw=2.6, markersize=6,
+             label=f"Truncated DW basis (J=0..{cut_J})")
+    ax1.axvspan(cut_J + 0.15, full_J + 0.3, color="#e2e8f0", alpha=0.7,
+                label="Removed coarser layers (0% reuse)")
+
+    ax1.set_ylim(-5, 105)
+    ax1.set_xticks(levels_full)
+    ax1.set_xticklabels([f"{j}\n$2^{{{j}}}$" for j in levels_full])
+    ax1.set_xlabel("level $j$ / diffusion steps $2^j$", fontsize=11)
+    ax1.set_ylabel("reusable after transfer (%)", fontsize=11)
+    ax1.set_title("Level-by-Level: Full vs. Truncated Tree", fontsize=12)
+    ax1.grid(True, linestyle=":", alpha=0.6)
+    ax1.legend(loc="upper right", fontsize=8.5)
+
+    # --- Right Panel: Cumulative Tree Reusability Across Your Ablation Table (J=0..4) ---
+    ablation_Js = np.arange(5)
+    cumulative_dw_reuse = [
+        100.0 * sum(reusable_counts[:j + 1]) / sum(total_counts[:j + 1])
+        for j in ablation_Js
+    ]
+    full_tree_avg = 100.0 * sum(reusable_counts) / sum(total_counts)
+
+    bars = ax2.bar(ablation_Js, cumulative_dw_reuse, color="#3182ce", width=0.55, edgecolor="black")
+    ax2.axhline(full_tree_avg, color="#dd6b20", linestyle="--", lw=2,
+                label=f"Full untruncated tree (J=0..{full_J}): {full_tree_avg:.1f}%")
+
+    for bar, val in zip(bars, cumulative_dw_reuse):
+        ax2.text(bar.get_x() + bar.get_width() / 2, val + 2.0, f"{val:.1f}%",
+                 ha="center", va="bottom", fontsize=10, fontweight="bold")
+
+    ax2.set_ylim(0, 112)
+    ax2.set_xticks(ablation_Js)
+    ax2.set_xticklabels([f"J = {j}\n({total_counts[j]} feat)" for j in ablation_Js])
+    ax2.set_xlabel("Top Kept Layer ($J$) from Ablation Table", fontsize=11)
+    ax2.set_ylabel("Total Kept Tree Reusable (%)", fontsize=11)
+    ax2.set_title("Overall Reusability Gain by Removing Coarse Layers", fontsize=12)
+    ax2.grid(True, axis="y", linestyle=":", alpha=0.6)
+    ax2.legend(loc="lower left", fontsize=9.5)
+
+    plt.tight_layout()
+    #plt.show()
+    plt.savefig("tree_reuse_comparison.png", bbox_inches="tight")
+
+
+
+# =====================================================================
+# plotting the fitted V(s) heatmap and top active wavelets before and after closing the door
+# =====================================================================
+def plot_learned_vf_and_wavelets(env1, phis1, psis1, X1, w1, env2, phis2, psis2, X2, w2, lvl_phi=1, lvl_psi=0):
+    """Visualizes fitted V(s) heatmaps, policy arrows, and top-weighted basis functions in Phase 1 vs. Phase 2."""
+    fig, axes = plt.subplots(2, 3, figsize=(14, 8.2))
+    
+    # Colormaps with dark grey for walls
+    vf_cmap = plt.get_cmap("viridis").copy()
+    vf_cmap.set_bad(color="#333333")
+    basis_cmap = plt.get_cmap("coolwarm").copy()
+    basis_cmap.set_bad(color="#333333")
+
+    # Arrow offsets for actions: Up (-1,0), Down (1,0), Left (0,-1), Right (0,1)
+    arrow_dx = {0: 0.0, 1: 0.0, 2: -0.28, 3: 0.28}
+    arrow_dy = {0: -0.28, 1: 0.28, 2: 0.0, 3: 0.0}
+
+    phases = [
+        ("Phase 1 (All Doors Open)", env1, phis1[lvl_phi], psis1[lvl_psi], X1, w1),
+        ("Phase 2 (Bottom Door Closed)", env2, phis2[lvl_phi], psis2[lvl_psi], X2, w2)
+    ]
+
+    print("\n=== WEIGHT ENERGY BREAKDOWN: SCALING FUNCTIONS vs. WAVELETS ===")
+    for row_idx, (title_prefix, env, phi_mat, psi_mat, X, weights) in enumerate(phases):
+        n_phi = phi_mat.shape[1]
+        
+        # Compute L2 weight importance for every feature column across all 4 actions
+        feat_importance = np.linalg.norm(weights, axis=1)
+        phi_importance = feat_importance[:n_phi]
+        psi_importance = feat_importance[n_phi:]
+
+        # Print % of total weight energy held by scaling functions vs. wavelets
+        total_energy = np.sum(feat_importance ** 2) + 1e-12
+        phi_pct = 100.0 * np.sum(phi_importance ** 2) / total_energy
+        psi_pct = 100.0 * np.sum(psi_importance ** 2) / total_energy
+        print(f"  {title_prefix}: Scaling (\u03a6_{lvl_phi}) = {phi_pct:.1f}% | Wavelets (\u03a8_{lvl_psi}) = {psi_pct:.1f}%")
+
+        # 1. Fitted Value Function V(s) = max_a Q(s, a)
+        q_vals = X @ weights
+        v_vals = np.max(q_vals, axis=1)
+        best_actions = np.argmax(q_vals, axis=1)
+
+        v_grid = np.full((env.height, env.width), np.nan)
+        for s_idx, (r, c) in enumerate(env.open_cells):
+            v_grid[r, c] = v_vals[s_idx]
+
+        ax_v = axes[row_idx, 0]
+        im_v = ax_v.imshow(v_grid, cmap=vf_cmap)
+        fig.colorbar(im_v, ax=ax_v, fraction=0.046, pad=0.04)
+
+        # Overlay policy arrows (skip goal state at bottom-right)
+        goal_id = env.num_states - 1
+        for s_idx, (r, c) in enumerate(env.open_cells):
+            if s_idx == goal_id:
+                ax_v.plot(c, r, marker="*", markersize=11, color="gold", markeredgecolor="black")
+            else:
+                act = int(best_actions[s_idx])
+                ax_v.arrow(c, r, arrow_dx[act], arrow_dy[act], head_width=0.18,
+                           head_length=0.18, fc="white", ec="white", alpha=0.85)
+
+        ax_v.set_title(f"{title_prefix}\nFitted Value Function $V(s)$", fontsize=10.5)
+        ax_v.set_xticks([])
+        ax_v.set_yticks([])
+
+        # 2. Top-Weighted Scaling Function (\Phi)
+        best_phi_idx = int(np.argmax(phi_importance))
+        phi_vec = phi_mat[:, best_phi_idx]
+        phi_grid = np.full((env.height, env.width), np.nan)
+        for s_idx, (r, c) in enumerate(env.open_cells):
+            phi_grid[r, c] = phi_vec[s_idx]
+
+        ax_p = axes[row_idx, 1]
+        vm_p = np.nanmax(np.abs(phi_grid))
+        im_p = ax_p.imshow(phi_grid, cmap=basis_cmap, vmin=-vm_p, vmax=vm_p)
+        fig.colorbar(im_p, ax=ax_p, fraction=0.046, pad=0.04)
+        ax_p.set_title(f"Top Scaling Function $\\phi_{{1,{best_phi_idx}}}$\n(Weight Norm = {phi_importance[best_phi_idx]:.2f})", fontsize=10.5)
+        ax_p.set_xticks([])
+        ax_p.set_yticks([])
+
+        # 3. Top-Weighted Wavelet (\Psi)
+        best_psi_idx = int(np.argmax(psi_importance))
+        psi_vec = psi_mat[:, best_psi_idx]
+        psi_grid = np.full((env.height, env.width), np.nan)
+        for s_idx, (r, c) in enumerate(env.open_cells):
+            psi_grid[r, c] = psi_vec[s_idx]
+
+        ax_w = axes[row_idx, 2]
+        vm_w = np.nanmax(np.abs(psi_grid))
+        im_w = ax_w.imshow(psi_grid, cmap=basis_cmap, vmin=-vm_w, vmax=vm_w)
+        fig.colorbar(im_w, ax=ax_w, fraction=0.046, pad=0.04)
+        ax_w.set_title(f"Top Wavelet $\\psi_{{0,{best_psi_idx}}}$\n(Weight Norm = {psi_importance[best_psi_idx]:.2f})", fontsize=10.5)
+        ax_w.set_xticks([])
+        ax_w.set_yticks([])
+
+    plt.suptitle("Learned Value Function Shape & Active Diffusion Wavelets (Phase 1 vs. Phase 2)", fontsize=13, y=0.98)
+    plt.tight_layout(rect=[0, 0, 1, 0.94])
+    #plt.show
+    plt.savefig("vf_and_active_wavelets.png")
+
+
+# =====================================================================
+# 5. Main Execution Block 
+# =====================================================================
+if __name__ == "__main__":
+    np.random.seed(42)
+    qr_epsilon = 0.1
+    max_J = 6
+    lvl_phi, lvl_psi = 1, 0
+
+
+    print("=== PHASE 1: LINEAR SARSA IN ENVIRONMENT 1 (ALL DOORS OPEN) ===")
+    env1 = RoomGridWorld("2x2_open")
+    T1 = env1.get_diffusion_matrix()
+    phis1, psis1, _ = diffusion_wavelet_tree(T1, epsilon=qr_epsilon, J=max_J)
+    X1 = build_multiscale_features(phis1[lvl_phi], psis1[lvl_psi])
+    
+    _, num_feat_1 = X1.shape
+    goal_1 = env1.num_states - 1
+    
+    agent = LinearSARSAAgent(num_actions=env1.num_actions, num_features=num_feat_1, lr=0.1, epsilon=0.15)
+    steps_env1 = train_linear_sarsa(env1, X1, agent, goal_1, episodes=60)
+    
+    print(f"Env 1 States: {env1.num_states} -> Multi-Scale Features: {num_feat_1}")
+    print(f"  First 5 episodes: {steps_env1[:5]}")
+    print(f"  Last 5 episodes:  {steps_env1[-5:]}")
+
+
+
+    print("\n=== PHASE 2: BASIS-ALIGNED TRANSFER TO ENVIRONMENT 2 (DOOR CLOSED) ===")
+    env2 = RoomGridWorld("2x2_door_closed")
+    T2 = env2.get_diffusion_matrix()
+    phis2, psis2, _ = diffusion_wavelet_tree(T2, epsilon=qr_epsilon, J=max_J)
+    X2 = build_multiscale_features(phis2[lvl_phi], psis2[lvl_psi])
+    
+    _, num_feat_2 = X2.shape
+    goal_2 = env2.num_states - 1
+
+    weights_phase1 = agent.weights.copy()
+    agent.weights = align_wavelet_weights(env1, X1, env2, X2, agent.weights)
+    
+    agent.epsilon = 0.15
+    steps_env2 = []
+    for ep in range(25):
+        ep_steps = train_linear_sarsa(env2, X2, agent, goal_2, episodes=1).pop()
+        steps_env2.append(ep_steps)
+        agent.epsilon = max(0.02, agent.epsilon * 0.90)
+        print(f"  Episode {ep+1:02d}: Steps = {ep_steps:3d} (epsilon={agent.epsilon:.3f})")
+
+
+    #plot_dw_scaling_functions(env1, phis1, s0_coord=(1, 1), levels=(1, 2, 3, 4))
+    #plot_reuse_curves(env1, T1, phis1, env2, T2, phis2, max_level=max_J, tol=1e-2)
+
+    
+    # Run the comparison table
+    # run_layer_ablation_experiment()
+    # plot_truncated_reuse_comparison(env1, T1, phis1, env2, T2, phis2, full_J=max_J, cut_J=3, tol=1e-2)
+    plot_learned_vf_and_wavelets(
+    env1, phis1, psis1, X1, weights_phase1,
+    env2, phis2, psis2, X2, agent.weights,
+    lvl_phi=lvl_phi, lvl_psi=lvl_psi
+    )
+
+

@@ -1,0 +1,238 @@
+#Orthogonal Basis Alignmnet Matrix
+
+import numpy as np
+import scipy.linalg as linalg
+
+# =====================================================================
+# 1. Mahadevan's Diffusion Wavelet Tree Algorithm
+# =====================================================================
+def pivoted_qr_truncate(A, epsilon):
+    Q, R, P = linalg.qr(A, pivoting=True)
+    diag_R = np.abs(np.diag(R))
+    rank = max(np.sum(diag_R > epsilon), 1)
+    
+    Q_truncated = Q[:, :rank]
+    R_truncated = R[:rank, :]
+    inv_P = np.argsort(P)
+    R_truncated = R_truncated[:, inv_P]
+    
+    return Q_truncated, R_truncated
+
+def diffusion_wavelet_tree(T, epsilon, J):
+    n, _ = T.shape
+    Phi_0 = np.eye(n)
+    T_0 = T.copy()
+    
+    phi_list = [Phi_0]
+    psi_list = []
+    T_list = [T_0]
+    
+    for j in range(J):
+        T_j = T_list[j]
+        Phi_j = phi_list[j]
+        n_j, _ = T_j.shape
+        
+        Q_j, R_j = pivoted_qr_truncate(T_j, epsilon)
+        
+        Phi_next = Phi_j @ Q_j
+        phi_list.append(Phi_next)
+        
+        T_next = R_j @ R_j.T
+        T_list.append(T_next)
+        
+        Orthogonal_Complement = np.eye(n_j) - (Q_j @ Q_j.T)
+        Q_psi, _ = pivoted_qr_truncate(Orthogonal_Complement, epsilon)
+        
+        Psi_j = Phi_j @ Q_psi
+        psi_list.append(Psi_j)
+        
+    return phi_list, psi_list
+
+# =====================================================================
+# 2. Grid World Environment
+# =====================================================================
+class RoomGridWorld:
+    def __init__(self, room_layout_type="2x2_open"):
+        self.grid = np.zeros((7, 7), dtype=int)
+        
+        # Build intersecting walls to form 4 rooms
+        for i in range(7):
+            self.grid[3, i] = 1
+            self.grid[i, 3] = 1
+            
+        # Open the 4 connecting doors
+        doors = [(1, 3), (3, 1), (3, 5), (5, 3)]
+        for r, c in doors:
+            self.grid[r, c] = 0
+            
+        # Scenario change: close the bottom door
+        if room_layout_type == "2x2_door_closed":
+            self.grid[5, 3] = 1
+            
+        self.open_cells = []
+        for r in range(7):
+            for c in range(7):
+                if self.grid[r, c] == 0:
+                    self.open_cells.append((r, c))
+                    
+        self.num_states = len(self.open_cells)
+        self.cell_to_state = {cell: i for i, cell in enumerate(self.open_cells)}
+        self.actions = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+        self.num_actions = len(self.actions)
+
+    def get_diffusion_matrix(self):
+        W = np.zeros((self.num_states, self.num_states))
+        for s_idx, (r, c) in enumerate(self.open_cells):
+            for dr, dc in self.actions:
+                nr, nc = r + dr, c + dc
+                if (nr, nc) in self.cell_to_state:
+                    W[s_idx, self.cell_to_state[(nr, nc)]] = 1.0
+        np.fill_diagonal(W, 1.0)
+        d = np.sum(W, axis=1)
+        D_inv_sqrt = np.diag(1.0 / np.sqrt(d))
+        return D_inv_sqrt @ W @ D_inv_sqrt
+
+    def step(self, state_id, action_id, goal_id):
+        r, c = self.open_cells[state_id]
+        dr, dc = self.actions[action_id]
+        next_cell = (r + dr, c + dc)
+        
+        if next_cell in self.cell_to_state:
+            next_state = self.cell_to_state[next_cell]
+        else:
+            next_state = state_id
+            
+        done = (next_state == goal_id)
+        reward = 20.0 if done else -1.0
+        return next_state, reward, done
+
+# =====================================================================
+# 3. Linear Feature SARSA Agent
+# =====================================================================
+class LinearSARSAAgent:
+    # ADJUSTED: Lowered lr to 0.05 for stability, initial epsilon=0.15 for exploration
+    def __init__(self, num_actions, num_features, lr=0.05, gamma=0.95, epsilon=0.15):
+        self.num_actions = num_actions
+        self.lr = lr
+        self.gamma = gamma
+        self.epsilon = epsilon
+        self.weights = np.zeros((num_features, num_actions))
+        
+    def get_q_values(self, features):
+        return features @ self.weights
+        
+    def choose_action(self, features):
+        if np.random.rand() < self.epsilon:
+            return np.random.choice(self.num_actions)
+        return np.argmax(self.get_q_values(features))
+        
+    def update(self, phi, action, reward, next_phi, next_action, done):
+        current_q = (phi @ self.weights)[action]
+        if done:
+            target = reward
+        else:
+            target = reward + self.gamma * (next_phi @ self.weights)[next_action]
+            
+        td_error = target - current_q
+        self.weights[:, action] += self.lr * td_error * phi
+
+# =====================================================================
+# 4. Basis Alignment & Training Loop
+# =====================================================================
+def align_wavelet_weights(env1, X1, env2, X2, old_weights):
+    """
+    Computes a Basis Alignment Matrix M so that X2 @ M approximates X1
+    on all shared grid cells, then transforms old_weights into the new basis.
+    """
+    shared_idx_1 = []
+    shared_idx_2 = []
+    
+    for s2_idx, coord in enumerate(env2.open_cells):
+        if coord in env1.cell_to_state:
+            shared_idx_1.append(env1.cell_to_state[coord])
+            shared_idx_2.append(s2_idx)
+            
+    X1_shared = X1[shared_idx_1, :]
+    X2_shared = X2[shared_idx_2, :]
+    
+    M = np.linalg.pinv(X2_shared) @ X1_shared
+    aligned_weights = M @ old_weights
+    return aligned_weights
+
+def train_linear_sarsa(env, feature_matrix, agent, goal_state, episodes=15):
+    episode_steps = []
+    for ep in range(episodes):
+        state = 0
+        phi = feature_matrix[state, :]
+        action = agent.choose_action(phi)
+        
+        steps = 0
+        done = False
+        while not done and steps < 200:
+            next_state, reward, done = env.step(state, action, goal_state)
+            next_phi = feature_matrix[next_state, :]
+            next_action = agent.choose_action(next_phi)
+            
+            agent.update(phi, action, reward, next_phi, next_action, done)
+            
+            state = next_state
+            phi = next_phi
+            action = next_action
+            steps += 1
+            
+        episode_steps.append(steps)
+    return episode_steps
+
+def build_multiscale_features(phis, psis):
+    """Combines Level 1 scaling functions (room blurs) with Level 0 wavelets (sharp walls/doors)."""
+    X = np.hstack([phis[1], psis[0]])
+    # Normalize each state's feature row for stable linear SARSA updates
+    norms = np.linalg.norm(X, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return X / norms
+
+
+
+
+
+if __name__ == "__main__":
+    np.random.seed(42)
+    qr_epsilon = 0.1  # Stronger compression for cleaner room/door separation
+    
+    print("=== PHASE 1: LINEAR SARSA IN ENVIRONMENT 1 (ALL DOORS OPEN) ===")
+    env1 = RoomGridWorld("2x2_open")
+    T1 = env1.get_diffusion_matrix()
+    phis1, psis1 = diffusion_wavelet_tree(T1, epsilon=qr_epsilon, J=2)
+    X1 = build_multiscale_features(phis1, psis1)
+    
+    _, num_feat_1 = X1.shape
+    goal_1 = env1.num_states - 1
+    
+    agent = LinearSARSAAgent(num_actions=env1.num_actions, num_features=num_feat_1, lr=0.1, epsilon=0.15)
+    steps_env1 = train_linear_sarsa(env1, X1, agent, goal_1, episodes=60)
+    
+    print(f"Env 1 States: {env1.num_states} -> Multi-Scale Features: {num_feat_1}")
+    print(f"  First 5 episodes: {steps_env1[:5]}")
+    print(f"  Last 5 episodes:  {steps_env1[-5:]}")
+
+    print("\n=== PHASE 2: BASIS-ALIGNED TRANSFER TO ENVIRONMENT 2 (DOOR CLOSED) ===")
+    env2 = RoomGridWorld("2x2_door_closed")
+    T2 = env2.get_diffusion_matrix()
+    phis2, psis2 = diffusion_wavelet_tree(T2, epsilon=qr_epsilon, J=2)
+    X2 = build_multiscale_features(phis2, psis2)
+    
+    _, num_feat_2 = X2.shape
+    goal_2 = env2.num_states - 1
+    
+    # Align the basis and transform the agent's weights
+    agent.weights = align_wavelet_weights(env1, X1, env2, X2, agent.weights)
+    
+    # Keep exploration at 0.15 initially to escape the dead-end room, then decay
+    agent.epsilon = 0.15
+    steps_env2 = []
+    for ep in range(25):
+        ep_steps = train_linear_sarsa(env2, X2, agent, goal_2, episodes=1)[0]
+        steps_env2.append(ep_steps)
+        agent.epsilon = max(0.02, agent.epsilon * 0.90)  # Gradual decay
+        print(f"  Episode {ep+1:02d}: Steps = {ep_steps:3d} (epsilon={agent.epsilon:.3f})")
+

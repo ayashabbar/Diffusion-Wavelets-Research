@@ -1,0 +1,75 @@
+"""
+This approach builds the exact 3-step loop from Section 2 of the original Coifman paper. 
+It uses numpy and scipy to calculate the scaling functions (Φ) and wavelet details (Ψ) 
+directly from an adjacency matrix.
+"""
+
+import numpy as np
+import scipy.linalg as la
+import scipy.sparse as sp
+
+def compute_diffusion_wavelets(W, max_levels=3, threshold=1e-5):
+    """
+    Computes a basic orthogonal diffusion wavelet tree from an adjacency matrix.
+    """
+    n = W.shape[0]
+    
+    # Step 1: Create the initial Diffusion Operator (T) via Row-Normalization
+    degrees = np.array(W.sum(axis=1)).flatten()
+    D_inv = np.diag(1.0 / (degrees + 1e-10))
+    T = D_inv @ W  # Random walk operator
+    
+    # Initialize bases structures
+    # Phi[0] is the Identity matrix (the delta basis / highest resolution)
+    Phi = [np.eye(n)] 
+    Psi = []
+    
+    T_j = T.copy()
+    
+    for j in range(max_levels):
+        # 1. Dyadic dilation of the operator: T_j = T^{2^j}
+        # In a real pipeline, you apply T_j = T_j @ T_j
+        if j > 0:
+            T_j = T_j @ T_j
+            
+        # Project current operator onto the active scaling space
+        # (Using dense math for simplicity; sparse QR is preferred for large data)
+        q, r, p = la.qr(T_j, pivoting=True)
+        
+        # Keep columns that have non-trivial variance/energy above threshold
+        keep_idx = np.where(np.abs(np.diag(r)) > threshold)[0]
+        if len(keep_idx) == 0:
+            break
+            
+        # Extract new low-frequency scaling function matrix Phi_{j+1}
+        Phi_next = q[:, keep_idx]
+        Phi.append(Phi_next)
+        
+        # 2. Extract Wavelets (Psi_j) via Orthogonal Complement
+        # Remainder = Identity - Projection onto new Scaling Space
+        Proj_next = Phi_next @ Phi_next.T
+        Residual = np.eye(n) - Proj_next
+        
+        q_psi, r_psi, _ = la.qr(Residual, pivoting=True)
+        keep_psi_idx = np.where(np.abs(np.diag(r_psi)) > threshold)[0]
+        
+        Psi_j = q_psi[:, keep_psi_idx]
+        Psi.append(Psi_j)
+        
+    return Phi, Psi
+
+# --- Example Usage ---
+# Generate a dummy adjacency matrix of a small network (5 nodes)
+W = np.array([
+    [0, 1, 1, 0, 0],
+    [1, 0, 1, 0, 0],
+    [1, 1, 0, 1, 0],
+    [0, 0, 1, 0, 1],
+    [0, 0, 0, 1, 0]
+], dtype=float)
+
+Phi, Psi = compute_diffusion_wavelets(W, max_levels=2)
+
+print(f"Original network size: {W.shape[0]} nodes")
+print(f"Level 1 (Zoomed-out) Scaling Dimensions: {Phi[1].shape[1]}")
+print(f"Level 1 Wavelet Detail Vectors: {Psi[0].shape[1]}")
